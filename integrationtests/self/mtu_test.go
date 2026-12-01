@@ -200,3 +200,155 @@ func TestPathMTUDiscovery(t *testing.T) {
 		require.LessOrEqual(t, numPacketsLargerThanDiscoveredMTU, 1)
 	})
 }
+
+func TestMaxUDPPayloadSize(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const rtt = 5 * time.Millisecond
+		const (
+			serverMaxUDPPayloadSize = 1300 // limits the size of packets sent by the client
+			clientMaxUDPPayloadSize = 1350 // limits the size of packets sent by the server
+		)
+
+		var mx sync.Mutex
+		var maxPacketSizeClient, maxPacketSizeServer int
+		clientAddr := &net.UDPAddr{IP: net.ParseIP("1.0.0.1"), Port: 9001}
+		serverAddr := &net.UDPAddr{IP: net.ParseIP("1.0.0.2"), Port: 9002}
+		n := &simnet.Simnet{
+			Router: &callbackRouter{
+				Router: &simnet.PerfectRouter{},
+				OnSendPacket: func(p simnet.Packet) {
+					mx.Lock()
+					defer mx.Unlock()
+					if p.To.String() == serverAddr.String() {
+						maxPacketSizeClient = max(maxPacketSizeClient, len(p.Data))
+					} else {
+						maxPacketSizeServer = max(maxPacketSizeServer, len(p.Data))
+					}
+				},
+			},
+		}
+		// The link doesn't drop any packets, so Path MTU Discovery is only limited by
+		// the max_udp_payload_size advertised by the peer.
+		link := simnet.LinkSettings{MTU: protocol.MaxPacketBufferSize}
+		settings := simnet.NodeBiDiLinkSettings{Latency: rtt / 2, Uplink: link, Downlink: link}
+		clientPacketConn := n.NewEndpoint(clientAddr, settings)
+		defer clientPacketConn.Close()
+		serverPacketConn := n.NewEndpoint(serverAddr, settings)
+		defer serverPacketConn.Close()
+		defer n.Close()
+
+		var serverEventRecorder events.Recorder
+		ln, err := quic.Listen(
+			serverPacketConn,
+			getTLSConfig(),
+			getQuicConfig(&quic.Config{
+				InitialPacketSize: protocol.MinInitialPacketSize,
+				MaxUDPPayloadSize: serverMaxUDPPayloadSize,
+				Tracer:            newTracer(&serverEventRecorder),
+			}),
+		)
+		require.NoError(t, err)
+		defer ln.Close()
+
+		var clientEventRecorder events.Recorder
+		conn, err := quic.Dial(
+			context.Background(),
+			clientPacketConn,
+			serverAddr,
+			getTLSClientConfig(),
+			getQuicConfig(&quic.Config{
+				InitialPacketSize: protocol.MinInitialPacketSize,
+				MaxUDPPayloadSize: clientMaxUDPPayloadSize,
+				Tracer:            newTracer(&clientEventRecorder),
+			}),
+		)
+		require.NoError(t, err)
+		defer conn.CloseWithError(0, "")
+
+		serverConn, err := ln.Accept(context.Background())
+		require.NoError(t, err)
+		defer serverConn.CloseWithError(0, "")
+
+		serverErrChan := make(chan error, 1)
+		go func() {
+			str, err := serverConn.AcceptStream(context.Background())
+			if err != nil {
+				serverErrChan <- err
+				return
+			}
+			defer str.Close()
+			if _, err := io.Copy(str, str); err != nil {
+				serverErrChan <- err
+				return
+			}
+		}()
+
+		str, err := conn.OpenStream()
+		require.NoError(t, err)
+
+		clientErrChan := make(chan error, 1)
+		go func() {
+			data, err := io.ReadAll(str)
+			if err != nil {
+				clientErrChan <- err
+				return
+			}
+			if !bytes.Equal(data, PRDataLong) {
+				clientErrChan <- fmt.Errorf("echoed data doesn't match: %x", data)
+				return
+			}
+			clientErrChan <- nil
+		}()
+
+		_, err = str.Write(PRDataLong)
+		require.NoError(t, err)
+		str.Close()
+
+		select {
+		case err := <-clientErrChan:
+			require.NoError(t, err)
+		case err := <-serverErrChan:
+			t.Fatalf("server error: %v", err)
+		case <-time.After(20 * time.Second):
+			t.Fatal("timeout")
+		}
+
+		// Each endpoint advertises its configured max_udp_payload_size.
+		require.Equal(t, serverMaxUDPPayloadSize, int(remoteMaxUDPPayloadSize(t, &clientEventRecorder)))
+		require.Equal(t, clientMaxUDPPayloadSize, int(remoteMaxUDPPayloadSize(t, &serverEventRecorder)))
+
+		mx.Lock()
+		clientMaxPacketSize, serverMaxPacketSize := maxPacketSizeClient, maxPacketSizeServer
+		mx.Unlock()
+
+		// Path MTU Discovery runs up to, but never beyond, the peer's max_udp_payload_size.
+		clientMTU := lastMTU(t, &clientEventRecorder)
+		serverMTU := lastMTU(t, &serverEventRecorder)
+		t.Logf("client: discovered MTU: %d, max packet size: %d", clientMTU, clientMaxPacketSize)
+		t.Logf("server: discovered MTU: %d, max packet size: %d", serverMTU, serverMaxPacketSize)
+		require.GreaterOrEqual(t, clientMTU, serverMaxUDPPayloadSize-25)
+		require.LessOrEqual(t, clientMTU, serverMaxUDPPayloadSize)
+		require.GreaterOrEqual(t, serverMTU, clientMaxUDPPayloadSize-25)
+		require.LessOrEqual(t, serverMTU, clientMaxUDPPayloadSize)
+		require.LessOrEqual(t, clientMaxPacketSize, serverMaxUDPPayloadSize)
+		require.LessOrEqual(t, serverMaxPacketSize, clientMaxUDPPayloadSize)
+	})
+}
+
+func remoteMaxUDPPayloadSize(t *testing.T, recorder *events.Recorder) protocol.ByteCount {
+	t.Helper()
+	for _, ev := range recorder.Events(qlog.ParametersSet{}) {
+		if params := ev.(qlog.ParametersSet); params.Initiator == qlog.InitiatorRemote {
+			return params.MaxUDPPayloadSize
+		}
+	}
+	t.Fatal("no transport parameters received from the peer")
+	return 0
+}
+
+func lastMTU(t *testing.T, recorder *events.Recorder) int {
+	t.Helper()
+	mtuEvents := recorder.Events(qlog.MTUUpdated{})
+	require.NotEmpty(t, mtuEvents)
+	return mtuEvents[len(mtuEvents)-1].(qlog.MTUUpdated).Value
+}
