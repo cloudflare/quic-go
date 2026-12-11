@@ -1916,7 +1916,7 @@ func TestConnectionInitialPacketSizeFallback(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, protocol.ByteCount(protocol.MinInitialPacketSize), tc.conn.maxPacketSize())
-			require.Equal(t, uint32(estimateMaxPayloadSize(protocol.MinInitialPacketSize)), tc.conn.maxPayloadSizeEstimate.Load())
+			require.Equal(t, uint32(protocol.MinInitialPacketSize), tc.conn.pathMTUEstimate.Load())
 			require.Zero(t, tc.conn.config.InitialPacketSize)
 
 			tc.conn.peerParams.Store(&wire.TransportParameters{MaxUDPPayloadSize: 1300, ActiveConnectionIDLimit: 2})
@@ -3489,7 +3489,7 @@ func testConnectionPathValidation(t *testing.T, isNATRebinding, disableMTU, df b
 		}))
 		ping, _ := tc.conn.mtuDiscoverer.GetPing(monotime.Now())
 		ping.Handler.OnAcked(ping.Frame)
-		tc.conn.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(tc.conn.mtuDiscoverer.CurrentSize())))
+		tc.conn.pathMTUEstimate.Store(uint32(tc.conn.mtuDiscoverer.CurrentSize()))
 
 		newRemoteAddr := &net.UDPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 1234}
 		require.NotEqual(t, tc.remoteAddr, newRemoteAddr)
@@ -3616,7 +3616,7 @@ func testConnectionPathValidation(t *testing.T, isNATRebinding, disableMTU, df b
 		frames, _ := tc.conn.framer.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
 		require.True(t, slices.ContainsFunc(frames, func(f ackhandler.Frame) bool { _, ok := f.Frame.(*wire.NewTokenFrame); return ok }))
 		assert.Equal(t, protocol.ByteCount(1234), tc.conn.mtuDiscoverer.CurrentSize())
-		maxPayloadSize := estimateMaxPayloadSize(1234)
+		const maxPayloadSize = 1234 - 22 // zero-length DCID, 4-byte packet number, and lengthless DATAGRAM
 		require.Equal(t, &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxPayloadSize)}, tc.conn.SendDatagram(make([]byte, 1234)))
 		assert.False(t, tc.conn.mtuDiscoverer.ShouldSendProbe(monotime.Now()))
 		assert.Equal(t, !disableMTU && df, tc.conn.mtuDiscoverer.ShouldSendProbe(monotime.Now().Add(time.Hour)))
@@ -3685,7 +3685,7 @@ func TestConnectionMigrationMTUDiscovery(t *testing.T) {
 			defer tc.conn.sendQueue.Close()
 
 			require.Equal(t, protocol.ByteCount(protocol.MinInitialPacketSize), tc.conn.mtuDiscoverer.CurrentSize())
-			maxPayloadSize := estimateMaxPayloadSize(protocol.MinInitialPacketSize)
+			maxPayloadSize := protocol.MinInitialPacketSize - 22 - tc.destConnID.Len()
 			require.Equal(t, &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxPayloadSize)}, tc.conn.SendDatagram(make([]byte, protocol.MinInitialPacketSize)))
 			require.False(t, tc.conn.mtuDiscoverer.ShouldSendProbe(now))
 			require.Equal(t, !test.disableMTU && test.df, tc.conn.mtuDiscoverer.ShouldSendProbe(now.Add(time.Hour)))

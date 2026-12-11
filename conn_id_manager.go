@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/qerr"
@@ -28,6 +29,7 @@ type connIDManager struct {
 	activeSequenceNumber      uint64
 	highestRetired            uint64 // the highest Retire Prior To value received
 	activeConnectionID        protocol.ConnectionID
+	activeConnectionIDLen     atomic.Uint32 // read by SendDatagram outside the connection loop
 	activeStatelessResetToken *protocol.StatelessResetToken
 
 	// We change the connection ID after sending on average
@@ -50,13 +52,14 @@ func newConnIDManager(
 	removeStatelessResetToken func(protocol.StatelessResetToken),
 	queueControlFrame func(wire.Frame),
 ) *connIDManager {
-	return &connIDManager{
-		activeConnectionID:        initialDestConnID,
+	h := &connIDManager{
 		addStatelessResetToken:    addStatelessResetToken,
 		removeStatelessResetToken: removeStatelessResetToken,
 		queueControlFrame:         queueControlFrame,
 		queue:                     make([]newConnID, 0, protocol.MaxActiveConnectionIDs),
 	}
+	h.setActiveConnectionID(initialDestConnID)
+	return h
 }
 
 func (h *connIDManager) AddFromPreferredAddress(connID protocol.ConnectionID, resetToken protocol.StatelessResetToken) error {
@@ -202,7 +205,7 @@ func (h *connIDManager) replaceActiveConnectionID(c newConnID) {
 		h.removeStatelessResetToken(*h.activeStatelessResetToken)
 	}
 	h.activeSequenceNumber = c.SequenceNumber
-	h.activeConnectionID = c.ConnectionID
+	h.setActiveConnectionID(c.ConnectionID)
 	h.activeStatelessResetToken = &c.StatelessResetToken
 	h.packetsSinceLastChange = 0
 	h.packetsPerConnectionID = protocol.PacketsPerConnectionID/2 + h.rand.Uint32N(protocol.PacketsPerConnectionID)
@@ -228,7 +231,16 @@ func (h *connIDManager) ChangeInitialConnID(newConnID protocol.ConnectionID) {
 	if h.activeSequenceNumber != 0 {
 		panic("expected first connection ID to have sequence number 0")
 	}
-	h.activeConnectionID = newConnID
+	h.setActiveConnectionID(newConnID)
+}
+
+func (h *connIDManager) setActiveConnectionID(connID protocol.ConnectionID) {
+	h.activeConnectionID = connID
+	h.activeConnectionIDLen.Store(uint32(connID.Len()))
+}
+
+func (h *connIDManager) ActiveConnectionIDLen() protocol.ByteCount {
+	return protocol.ByteCount(h.activeConnectionIDLen.Load())
 }
 
 // is called when the server provides a stateless reset token in the transport parameters

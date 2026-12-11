@@ -3,6 +3,7 @@ package self_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	mrand "math/rand/v2"
 	"net"
@@ -210,6 +211,64 @@ func TestDatagramSizeLimitWithMTUDiscovery(t *testing.T) {
 	datagram, err := serverConn.ReceiveDatagram(ctx)
 	require.NoError(t, err, "datagram should be deliverable when respecting MaxDatagramPayloadSize")
 	require.Equal(t, datagramData, datagram)
+}
+
+func TestDatagramSizeLimitWithDestinationConnectionID(t *testing.T) {
+	const packetSize = 1280
+	// Zero-length connection IDs are valid when an endpoint doesn't need them for routing;
+	// see RFC 9000, Sections 5.1 and 5.2.1. quic.Dial uses them by default.
+	for _, cidLen := range []int{0, 8, protocol.MaxConnIDLen} {
+		t.Run(fmt.Sprintf("CID length %d", cidLen), func(t *testing.T) {
+			// Give the server its own nonzero CID to ensure the send limit uses
+			// the peer's CID length, not the server's.
+			server := &quic.Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
+			defer server.Close()
+			ln, err := server.Listen(getTLSConfig(), getQuicConfig(&quic.Config{
+				EnableDatagrams:         true,
+				InitialPacketSize:       packetSize,
+				DisablePathMTUDiscovery: true,
+			}))
+			require.NoError(t, err)
+			defer ln.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			clientUDP := newUDPConnLocalhost(t)
+			clientConfig := getQuicConfig(&quic.Config{EnableDatagrams: true})
+			var clientConn *quic.Conn
+			if cidLen == 0 {
+				clientConn, err = quic.Dial(ctx, clientUDP, ln.Addr(), getTLSClientConfig(), clientConfig)
+			} else {
+				client := &quic.Transport{Conn: clientUDP, ConnectionIDLength: cidLen}
+				defer client.Close()
+				clientConn, err = client.Dial(ctx, ln.Addr(), getTLSClientConfig(), clientConfig)
+			}
+			require.NoError(t, err)
+			defer clientConn.CloseWithError(0, "")
+			serverConn, err := ln.Accept(ctx)
+			require.NoError(t, err)
+			defer serverConn.CloseWithError(0, "")
+
+			// Allow for the largest packet number and a lengthless DATAGRAM frame.
+			const overhead = 1 + 4 + 16 + 1 // short header byte, packet number, AEAD tag, frame type
+			maxPayload := packetSize - overhead - cidLen
+			payload := bytes.Repeat([]byte{0xab}, maxPayload)
+			require.NoError(t, serverConn.SendDatagram(payload))
+			received, err := clientConn.ReceiveDatagram(ctx)
+			require.NoError(t, err)
+			require.Equal(t, payload, received, "payload at the limit must be delivered")
+			tooLarge := &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxPayload)}
+			require.ErrorIs(t, serverConn.SendDatagram(make([]byte, maxPayload+1)), tooLarge)
+
+			// The previous estimate assumed a 20-byte CID but omitted the packet number and
+			// DATAGRAM frame type. With a 20-byte CID it accepted payloads that didn't fit,
+			// and the packer then dropped them silently. They must now be rejected.
+			const previousEstimateOverhead = 1 + protocol.MaxConnIDLen + 16
+			if previousLimit := packetSize - previousEstimateOverhead; previousLimit > maxPayload {
+				require.ErrorIs(t, serverConn.SendDatagram(make([]byte, previousLimit)), tooLarge)
+			}
+		})
+	}
 }
 
 func TestDatagramLoss(t *testing.T) {
