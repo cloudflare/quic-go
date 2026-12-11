@@ -178,7 +178,7 @@ type Conn struct {
 	packer        packer
 	mtuDiscoverer *mtuFinder // initialized after the first write at the configured Initial size
 
-	maxPayloadSizeEstimate atomic.Uint32
+	pathMTUEstimate atomic.Uint32 // read by SendDatagram outside the connection loop
 
 	cryptoStreamHandler cryptoStreamHandler
 
@@ -331,7 +331,7 @@ var newConnection = func(
 		s.qlogger,
 		s.logger,
 	)
-	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
+	s.pathMTUEstimate.Store(uint32(s.config.initialPacketSize()))
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiLocal:   protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -468,7 +468,7 @@ var newClientConnection = func(
 		s.qlogger,
 		s.logger,
 	)
-	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
+	s.pathMTUEstimate.Store(uint32(s.config.initialPacketSize()))
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiRemote: protocol.ByteCount(s.config.InitialStreamReceiveWindow),
 		InitialMaxStreamDataBidiLocal:  protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -928,7 +928,7 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 
 	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
 	c.sentPacketHandler.MigratedPath(now, initialPacketSize)
-	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
+	c.pathMTUEstimate.Store(uint32(initialPacketSize))
 	c.mtuDiscoverer.Reset(initialPacketSize, c.maxMTU())
 	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), udp.PacketInfo{}, utils.DefaultLogger) // TODO: find a better way
 	if !c.config.DisablePathMTUDiscovery && c.conn.capabilities().DF {
@@ -1327,7 +1327,7 @@ func (c *Conn) handleShortHeaderPacket(
 	c.queueControlFrame(&wire.NewTokenFrame{Token: token})
 	initialPacketSize := protocol.ByteCount(cmp.Or(c.config.InitialPacketSize, protocol.MinInitialPacketSize))
 	c.sentPacketHandler.MigratedPath(p.rcvTime, initialPacketSize)
-	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
+	c.pathMTUEstimate.Store(uint32(initialPacketSize))
 	c.mtuDiscoverer.Reset(initialPacketSize, c.maxMTU())
 	if !c.config.DisablePathMTUDiscovery && c.conn.capabilities().DF {
 		c.mtuDiscoverer.Start(p.rcvTime)
@@ -2261,9 +2261,8 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	// If one of the acknowledged packets was a Path MTU probe packet, this might have increased the Path MTU estimate.
 	if c.mtuDiscoverer != nil {
 		mtu := c.mtuDiscoverer.CurrentSize()
-		maxPayloadSize := estimateMaxPayloadSize(mtu)
-		if maxPayloadSize > protocol.ByteCount(c.maxPayloadSizeEstimate.Load()) {
-			c.maxPayloadSizeEstimate.Store(uint32(maxPayloadSize))
+		if mtu > protocol.ByteCount(c.pathMTUEstimate.Load()) {
+			c.pathMTUEstimate.Store(uint32(mtu))
 			c.sentPacketHandler.SetMaxDatagramSize(mtu)
 		}
 	}
@@ -2974,7 +2973,7 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 	if packetSize >= initialPacketSize {
 		if err != nil {
 			initialPacketSize = protocol.MinInitialPacketSize
-			c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.MinInitialPacketSize)))
+			c.pathMTUEstimate.Store(protocol.MinInitialPacketSize)
 			c.sentPacketHandler.SetMaxDatagramSize(protocol.MinInitialPacketSize)
 		}
 		c.mtuDiscoverer = newMTUDiscoverer(c.rttStats, initialPacketSize, c.maxMTU(), c.qlogger)
@@ -3187,11 +3186,9 @@ func (c *Conn) SendDatagram(p []byte) error {
 	}
 
 	f := &wire.DatagramFrame{DataLenPresent: true}
-	// The payload size estimate is conservative.
-	// Under many circumstances we could send a few more bytes.
 	maxDataLen := min(
 		f.MaxDataLen(params.MaxDatagramFrameSize, c.version),
-		protocol.ByteCount(c.maxPayloadSizeEstimate.Load()),
+		c.estimateMaxDatagramPayloadSize(),
 	)
 	// An empty DATAGRAM frame with a length field is 2 bytes.
 	if protocol.ByteCount(len(p)) > maxDataLen || params.MaxDatagramFrameSize == 1 {
@@ -3200,6 +3197,30 @@ func (c *Conn) SendDatagram(p []byte) error {
 	f.Data = make([]byte, len(p))
 	copy(f.Data, p)
 	return c.datagramQueue.Add(f)
+}
+
+// estimateMaxDatagramPayloadSize returns the largest DATAGRAM payload that fits in a 1-RTT packet.
+// The peer chooses the destination connection ID we send, and it may be anywhere from 0 to 20 bytes.
+// Zero-length IDs are valid when the peer doesn't need them for routing, e.g. a client with its own
+// UDP socket (RFC 9000, Sections 5.1 and 5.2.1):
+// https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1
+// https://www.rfc-editor.org/rfc/rfc9000.html#section-5.2.1
+// Assuming the maximum length would reject payloads that fit, so use the active ID's length.
+func (c *Conn) estimateMaxDatagramPayloadSize() protocol.ByteCount {
+	mtu := protocol.ByteCount(c.pathMTUEstimate.Load())
+	const tagSize = 16
+	if c.perspective == protocol.PerspectiveClient {
+		select {
+		case <-c.handshakeCompleteChan:
+		default:
+			// Preserve the existing estimate for 0-RTT, which uses long headers.
+			return mtu - 1 - protocol.MaxConnIDLen - tagSize
+		}
+	}
+	// Reserve the largest packet number. The packer can omit the DATAGRAM
+	// length field when needed by placing that frame last in the packet.
+	const overhead = 1 + protocol.ByteCount(protocol.PacketNumberLen4) + tagSize + 1
+	return mtu - c.connIDManager.ActiveConnectionIDLen() - overhead
 }
 
 // ReceiveDatagram gets a message received in a QUIC datagram, as specified in RFC 9221.
@@ -3303,11 +3324,4 @@ func (c *Conn) NextConnection(ctx context.Context) (*Conn, error) {
 		c.streamsMap.UseResetMaps()
 		return c, nil
 	}
-}
-
-// estimateMaxPayloadSize estimates the maximum payload size for short header packets.
-// It is not very sophisticated: it just subtracts the size of header (assuming the maximum
-// connection ID length), and the size of the encryption tag.
-func estimateMaxPayloadSize(mtu protocol.ByteCount) protocol.ByteCount {
-	return mtu - 1 /* type byte */ - 20 /* maximum connection ID length */ - 16 /* tag size */
 }

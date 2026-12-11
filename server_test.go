@@ -7,7 +7,9 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go/internal/handshake"
@@ -23,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
 type testServer struct{ *baseServer }
@@ -79,6 +82,7 @@ func newTestServer(t *testing.T, serverOpts *serverOpts) *testServer {
 		serverOpts.tokenGeneratorKey,
 		serverOpts.maxTokenAge,
 		verifySourceAddress,
+		0,
 		serverOpts.disableVersionNegotiation,
 		serverOpts.acceptEarly,
 	)
@@ -484,6 +488,137 @@ func TestServerRetry(t *testing.T) {
 
 	server.handlePacket(packet)
 	checkRetry(t, conn, &eventRecorder, protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5}))
+}
+
+func TestServerRetryQueueDefault(t *testing.T) {
+	tr := &Transport{
+		Conn:                newUDPConnLocalhost(t),
+		VerifySourceAddress: func(net.Addr) bool { return true },
+	}
+	defer tr.Close()
+	ln, err := tr.Listen(&tls.Config{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, protocol.MaxServerUnprocessedPackets, cap(ln.baseServer.retryQueue))
+}
+
+func TestServerRetryQueueInvalidCapacity(t *testing.T) {
+	tr := &Transport{RetryQueueCapacity: -1}
+	_, err := tr.Listen(&tls.Config{}, nil)
+	require.ErrorContains(t, err, "RetryQueueCapacity must not be negative")
+}
+
+type retryTestPacketConn struct {
+	mockPacketConn
+	writes    chan []byte
+	unblock   chan struct{}
+	closeOnce sync.Once
+}
+
+func (c *retryTestPacketConn) Close() error {
+	c.closeOnce.Do(func() { c.mockPacketConn.Close() })
+	return nil
+}
+
+func (c *retryTestPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	select {
+	case c.writes <- slices.Clone(p):
+	case <-c.unblock:
+	}
+	return len(p), nil
+}
+
+func TestServerRetryQueueCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &retryTestPacketConn{
+			mockPacketConn: mockPacketConn{
+				localAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9001},
+				readErrs:  make(chan error),
+			},
+			writes:  make(chan []byte),
+			unblock: make(chan struct{}),
+		}
+		const capacity = 2
+		tr := &Transport{
+			Conn:                conn,
+			createdConn:         true,
+			VerifySourceAddress: func(net.Addr) bool { return true },
+			RetryQueueCapacity:  capacity,
+		}
+		defer tr.Close()
+		unblock := sync.OnceFunc(func() { close(conn.unblock) })
+		defer unblock()
+		ln, err := tr.Listen(&tls.Config{}, nil)
+		require.NoError(t, err)
+		remoteAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9002}
+		destID := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8})
+		enqueue := func(i byte) {
+			ln.baseServer.handlePacket(getValidInitialPacket(t, remoteAddr, protocol.ParseConnectionID([]byte{i}), destID))
+		}
+
+		enqueue(0)
+		synctest.Wait() // The first Retry is blocked in WriteTo.
+		for i := range capacity + 1 {
+			enqueue(byte(i + 1))
+		}
+		synctest.Wait()
+		require.Len(t, ln.baseServer.retryQueue, capacity)
+
+		for i := range capacity + 1 {
+			select {
+			case data := <-conn.writes:
+				hdr, _, _, err := wire.ParsePacket(data)
+				require.NoError(t, err)
+				require.Equal(t, protocol.PacketTypeRetry, hdr.Type)
+				require.Equal(t, protocol.ParseConnectionID([]byte{byte(i)}), hdr.DestConnectionID)
+			case <-time.After(time.Second):
+				t.Fatal("expected a Retry response")
+			}
+		}
+		synctest.Wait()
+		select {
+		case <-conn.writes:
+			t.Fatal("expected the Initial that exceeded the queue capacity to be dropped")
+		default:
+		}
+
+		enqueue(0)
+		synctest.Wait()
+		enqueue(1)
+		synctest.Wait()
+		require.Len(t, ln.baseServer.retryQueue, 1)
+		require.NoError(t, ln.Close())
+		unblock()
+		synctest.Wait()
+		require.Empty(t, ln.baseServer.retryQueue)
+	})
+}
+
+func TestServerRetryReleasesBuffer(t *testing.T) {
+	for _, writeErr := range []error{nil, errors.New("write failed")} {
+		name := "success"
+		if writeErr != nil {
+			name = "write error"
+		}
+		t.Run(name, func(t *testing.T) {
+			conn := NewMockRawConn(gomock.NewController(t))
+			conn.EXPECT().WritePacket(gomock.Any(), gomock.Any(), gomock.Any(), uint16(0), protocol.ECNUnsupported).Return(0, writeErr)
+			server := &baseServer{
+				conn:            conn,
+				connIDGenerator: &protocol.DefaultConnectionIDGenerator{},
+				tokenGenerator:  handshake.NewTokenGenerator(TokenGeneratorKey{}),
+				logger:          utils.DefaultLogger,
+			}
+			buf := udp.GetPacketBuffer()
+			// Keep an extra reference so Release can be observed without relying on sync.Pool reuse.
+			buf.Split()
+			p := rejectedPacket{
+				receivedPacket: receivedPacket{buffer: buf, remoteAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9001}},
+				hdr:            &wire.Header{Type: protocol.PacketTypeInitial, Version: protocol.Version1},
+			}
+			require.PanicsWithValue(t, "packetBuffer refCount not zero", func() { server.sendRetry(p) })
+			buf.Release() // Release the test's reference.
+		})
+	}
 }
 
 func TestServerTokenValidation(t *testing.T) {
