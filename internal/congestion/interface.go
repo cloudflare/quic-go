@@ -18,3 +18,14 @@ type SendAlgorithm interface {
 	OnSpuriousLoss(number protocol.PacketNumber)
 	SetMaxDatagramSize(protocol.ByteCount)
 }
+
+// PacketEventSendAlgorithm is an optional interface implemented by congestion
+// controllers (such as BBRv3) that require per-packet byte counts, receive
+// timestamps, and distinction between packet loss and ECN CE marks.
+type PacketEventSendAlgorithm interface {
+	SendAlgorithm
+	OnPacketSentWithInFlight(sentTime monotime.Time, bytesInFlight protocol.ByteCount, packetNumber protocol.PacketNumber, bytes protocol.ByteCount, isRetransmittable bool)
+	OnPacketAckedWithBytes(number protocol.PacketNumber, ackedBytes protocol.ByteCount, priorInFlight protocol.ByteCount, eventTime monotime.Time)
+	OnPacketLost(number protocol.PacketNumber, lostBytes protocol.ByteCount, eventTime monotime.Time)
+	OnSpuriousLossAt(number protocol.PacketNumber, eventTime monotime.Time)
+}

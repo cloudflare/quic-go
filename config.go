@@ -148,6 +148,7 @@ func populateConfig(config *Config) *Config {
 		MaxUDPPayloadSize:                config.MaxUDPPayloadSize,
 		DisablePathMTUDiscovery:          config.DisablePathMTUDiscovery,
 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
+		EnableBBR3:                       config.EnableBBR3,
 		Allow0RTT:                        config.Allow0RTT,
 		Tracer:                           config.Tracer,
 	}

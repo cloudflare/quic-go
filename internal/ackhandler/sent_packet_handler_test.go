@@ -115,6 +115,7 @@ func testSentPacketHandlerSendAndAcknowledge(t *testing.T, encLevel protocol.Enc
 		&utils.ConnectionStats{},
 		false,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -176,6 +177,7 @@ func TestSentPacketHandlerAcknowledgeSkippedPacket(t *testing.T) {
 		&utils.ConnectionStats{},
 		false,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -217,6 +219,7 @@ func TestSentPacketHandlerRTTAckEliciting(t *testing.T) {
 		1200,
 		rttStats,
 		&utils.ConnectionStats{},
+		false,
 		false,
 		false,
 		nil,
@@ -318,6 +321,7 @@ func TestSentPacketHandlerRTTAcrossPacketNumberSpaces(t *testing.T) {
 		&utils.ConnectionStats{},
 		false,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -359,6 +363,7 @@ func TestSentPacketHandlerCongestionAcrossPacketNumberSpaces(t *testing.T) {
 	var eventRecorder events.Recorder
 	sph := NewSentPacketHandler(
 		0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, false,
+		false,
 		nil, protocol.PerspectiveServer, &eventRecorder, utils.DefaultLogger,
 	)
 	var packets packetTracker
@@ -419,6 +424,7 @@ func testSentPacketHandlerRTTAckDelays(t *testing.T, encLevel protocol.Encryptio
 		1200,
 		rttStats,
 		&utils.ConnectionStats{},
+		false,
 		false,
 		false,
 		nil,
@@ -512,6 +518,7 @@ func testSentPacketHandlerAmplificationLimitServer(t *testing.T, addressValidate
 		&utils.ConnectionStats{},
 		addressValidated,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveServer,
 		nil,
@@ -583,6 +590,7 @@ func testSentPacketHandlerAmplificationLimitClient(t *testing.T, dropHandshake b
 		&utils.ConnectionStats{},
 		true,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -639,6 +647,7 @@ func TestSentPacketHandlerDelayBasedLossDetection(t *testing.T) {
 		rttStats,
 		&utils.ConnectionStats{},
 		true,
+		false,
 		false,
 		nil,
 		protocol.PerspectiveServer,
@@ -705,6 +714,7 @@ func TestSentPacketHandlerPacketBasedLossDetection(t *testing.T) {
 				utils.NewRTTStats(),
 				&utils.ConnectionStats{},
 				true,
+				false,
 				false,
 				nil,
 				protocol.PerspectiveServer,
@@ -794,6 +804,7 @@ func TestSentPacketHandlerAdaptiveTimeThreshold(t *testing.T) {
 		rttStats,
 		&utils.ConnectionStats{},
 		true,
+		false,
 		false,
 		nil,
 		protocol.PerspectiveServer,
@@ -948,6 +959,7 @@ func testSentPacketHandlerPTO(t *testing.T, encLevel protocol.EncryptionLevel, p
 		rttStats,
 		&utils.ConnectionStats{},
 		true,
+		false,
 		false,
 		nil,
 		protocol.PerspectiveServer,
@@ -1167,6 +1179,7 @@ func TestSentPacketHandlerPacketNumberSpacesPTO(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveServer,
 		nil,
@@ -1268,6 +1281,7 @@ func TestSentPacketHandler0RTT(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -1324,6 +1338,7 @@ func TestSentPacketHandlerCongestion(t *testing.T) {
 		rttStats,
 		&utils.ConnectionStats{},
 		true,
+		false,
 		false,
 		nil,
 		protocol.PerspectiveServer,
@@ -1427,6 +1442,7 @@ func testSentPacketHandlerRetry(t *testing.T, rtt, expectedRTT time.Duration) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -1480,6 +1496,7 @@ func TestSentPacketHandlerRetryAfterPTO(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -1527,6 +1544,7 @@ func TestSentPacketHandlerECN(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		true,
+		false,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -1664,6 +1682,7 @@ func TestSentPacketHandlerPathProbe(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -1745,6 +1764,7 @@ func TestSentPacketHandlerPathProbeAckAndLoss(t *testing.T) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -1822,6 +1842,7 @@ func testSentPacketHandlerRandomized(t *testing.T, seed uint64) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -1892,6 +1913,7 @@ func TestSentPacketHandlerSpuriousLoss(t *testing.T) {
 		utils.NewRTTStats(),
 		connStats,
 		true,
+		false,
 		false,
 		nil,
 		protocol.PerspectiveClient,
@@ -2097,6 +2119,7 @@ func benchmarkSendAndAcknowledge(b *testing.B, ackEvery, inFlight int) {
 		&utils.ConnectionStats{},
 		true,
 		false,
+		false,
 		nil,
 		protocol.PerspectiveClient,
 		nil,
@@ -2139,4 +2162,68 @@ func benchmarkSendAndAcknowledge(b *testing.B, ackEvery, inFlight int) {
 			ranges = ranges[:0]
 		}
 	}
+}
+
+func TestSentPacketHandlerBBR3(t *testing.T) {
+	rttStats := utils.NewRTTStats()
+	connStats := &utils.ConnectionStats{}
+	sph := NewSentPacketHandler(
+		0,
+		1200,
+		rttStats,
+		connStats,
+		true,
+		false,
+		true, // enableBBR3
+		nil,
+		protocol.PerspectiveClient,
+		nil,
+		utils.DefaultLogger,
+	)
+	h := sph.(*sentPacketHandler)
+	require.NotNil(t, h.packetEvents)
+
+	now := monotime.Now()
+	sph.DropPackets(protocol.EncryptionInitial, now)
+	sph.DropPackets(protocol.EncryptionHandshake, now)
+
+	// Send 5 packets, ACK packets 1..4 to trigger packet-threshold loss of packet 0,
+	// then ACK packet 0 to trigger spurious-loss reporting.
+	for i := range 5 {
+		pn := sph.PopPacketNumber(protocol.PacketNumberSpaceAppData)
+		sph.SentPacket(
+			now.Add(time.Duration(i)*time.Millisecond),
+			pn,
+			protocol.InvalidPacketNumber,
+			[]StreamFrame{{Frame: &wire.StreamFrame{}}},
+			nil,
+			protocol.Encryption1RTT,
+			protocol.ECNNon,
+			1200,
+			false,
+			false,
+		)
+	}
+	acked1RTT, err := sph.ReceivedAck(
+		&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 1, Largest: 4}}},
+		protocol.Encryption1RTT,
+		now.Add(30*time.Millisecond),
+	)
+	require.NoError(t, err)
+	require.True(t, acked1RTT)
+	require.Equal(t, int64(1), connStats.PacketsLost.Load())
+
+	_, err = sph.ReceivedAck(
+		&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 0, Largest: 4}}},
+		protocol.Encryption1RTT,
+		now.Add(35*time.Millisecond),
+	)
+	require.NoError(t, err)
+	require.Greater(t, connStats.CongestionWindow.Load(), uint64(0))
+
+	// Path migration must keep BBRv3 enabled on the new congestion controller.
+	prevCongestion := h.congestion
+	sph.MigratedPath(now.Add(40*time.Millisecond), 1200)
+	require.NotSame(t, prevCongestion, h.congestion)
+	require.NotNil(t, h.packetEvents)
 }

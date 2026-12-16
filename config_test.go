@@ -145,6 +145,8 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 			f.Set(reflect.ValueOf(true))
 		case "EnableStreamResetPartialDelivery":
 			f.Set(reflect.ValueOf(true))
+		case "EnableBBR3":
+			f.Set(reflect.ValueOf(true))
 		default:
 			t.Fatalf("all fields must be accounted for, but saw unknown field %q", fn)
 		}
@@ -208,6 +210,7 @@ func TestConfigDefaultValues(t *testing.T) {
 	require.Equal(t, protocol.ByteCount(protocol.InitialPacketSize), c.initialPacketSize())
 	require.Zero(t, c.MaxUDPPayloadSize)
 	require.Equal(t, protocol.ByteCount(protocol.MaxPacketBufferSize), c.maxUDPPayloadSize())
+	require.False(t, c.EnableBBR3)
 }
 
 func TestConfigZeroLimits(t *testing.T) {
